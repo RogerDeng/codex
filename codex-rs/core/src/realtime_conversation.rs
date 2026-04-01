@@ -7,6 +7,7 @@ use crate::config::RealtimeWsVersion;
 use crate::default_client::default_headers;
 use crate::error::CodexErr;
 use crate::error::Result as CodexResult;
+use crate::realtime_audio_bridge::spawn_realtime_audio_bridge;
 use crate::realtime_context::build_realtime_startup_context;
 use async_channel::Receiver;
 use async_channel::Sender;
@@ -19,9 +20,9 @@ use codex_api::RealtimeEvent;
 use codex_api::RealtimeEventParser;
 use codex_api::RealtimeSessionConfig;
 use codex_api::RealtimeSessionMode;
-use codex_api::RealtimeWebsocketClient;
-use codex_api::endpoint::realtime_websocket::RealtimeWebsocketEvents;
-use codex_api::endpoint::realtime_websocket::RealtimeWebsocketWriter;
+use codex_api::RealtimeWebrtcClient;
+use codex_api::endpoint::realtime_webrtc::RealtimeWebrtcEvents;
+use codex_api::endpoint::realtime_webrtc::RealtimeWebrtcWriter;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ConversationAudioParams;
 use codex_protocol::protocol::ConversationStartParams;
@@ -105,11 +106,10 @@ struct OutputAudioState {
 }
 
 struct RealtimeInputTask {
-    writer: RealtimeWebsocketWriter,
-    events: RealtimeWebsocketEvents,
+    writer: RealtimeWebrtcWriter,
+    events: RealtimeWebrtcEvents,
     user_text_rx: Receiver<String>,
     handoff_output_rx: Receiver<HandoffOutput>,
-    audio_rx: Receiver<RealtimeAudioFrame>,
     events_tx: Sender<RealtimeEvent>,
     handoff_state: RealtimeHandoffState,
     session_kind: RealtimeSessionKind,
@@ -130,8 +130,9 @@ impl RealtimeHandoffState {
 struct ConversationState {
     audio_tx: Sender<RealtimeAudioFrame>,
     user_text_tx: Sender<String>,
-    writer: RealtimeWebsocketWriter,
+    writer: RealtimeWebrtcWriter,
     handoff: RealtimeHandoffState,
+    audio_bridge_task: JoinHandle<()>,
     input_task: JoinHandle<()>,
     fanout_task: Option<JoinHandle<()>>,
     realtime_active: Arc<AtomicBool>,
@@ -170,7 +171,7 @@ impl RealtimeConversationManager {
             RealtimeEventParser::RealtimeV2 => RealtimeSessionKind::V2,
         };
 
-        let client = RealtimeWebsocketClient::new(api_provider);
+        let client = RealtimeWebrtcClient::new(api_provider);
         let connection = client
             .connect(
                 session_config,
@@ -193,12 +194,13 @@ impl RealtimeConversationManager {
 
         let realtime_active = Arc::new(AtomicBool::new(true));
         let handoff = RealtimeHandoffState::new(handoff_output_tx, session_kind);
+        let audio_bridge_task =
+            spawn_realtime_audio_bridge(writer.clone(), audio_rx, events_tx.clone());
         let task = spawn_realtime_input_task(RealtimeInputTask {
             writer: writer.clone(),
             events,
             user_text_rx,
             handoff_output_rx,
-            audio_rx,
             events_tx,
             handoff_state: handoff.clone(),
             session_kind,
@@ -210,6 +212,7 @@ impl RealtimeConversationManager {
             user_text_tx,
             writer,
             handoff,
+            audio_bridge_task,
             input_task: task,
             fanout_task: None,
             realtime_active: Arc::clone(&realtime_active),
@@ -390,6 +393,8 @@ async fn stop_conversation_state(
     fanout_task_stop: RealtimeFanoutTaskStop,
 ) {
     state.realtime_active.store(false, Ordering::Relaxed);
+    state.audio_bridge_task.abort();
+    let _ = state.audio_bridge_task.await;
     state.input_task.abort();
     let _ = state.input_task.await;
 
@@ -706,7 +711,6 @@ fn spawn_realtime_input_task(input: RealtimeInputTask) -> JoinHandle<()> {
         events,
         user_text_rx,
         handoff_output_rx,
-        audio_rx,
         events_tx,
         handoff_state,
         session_kind,
@@ -942,21 +946,6 @@ fn spawn_realtime_input_task(input: RealtimeInputTask) -> JoinHandle<()> {
                             error!("realtime stream closed: {mapped_error}");
                             break;
                         }
-                    }
-                }
-                frame = audio_rx.recv() => {
-                    match frame {
-                        Ok(frame) => {
-                            if let Err(err) = writer.send_audio_frame(frame).await {
-                                let mapped_error = map_api_error(err);
-                                error!("failed to send input audio: {mapped_error}");
-                                let _ = events_tx
-                                    .send(RealtimeEvent::Error(mapped_error.to_string()))
-                                    .await;
-                                break;
-                            }
-                        }
-                        Err(_) => break,
                     }
                 }
             }
